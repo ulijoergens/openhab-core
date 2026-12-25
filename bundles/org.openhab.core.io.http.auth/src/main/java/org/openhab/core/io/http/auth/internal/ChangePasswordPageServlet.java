@@ -128,6 +128,7 @@ public class ChangePasswordPageServlet extends AbstractAuthPageServlet {
         String responseBody = getPageTemplate().replace("{form_fields}", getFormFields(params));
         String buttonLabel = getLocalizedMessage("auth.button.changepassword");
         responseBody = responseBody.replace("{message}", message);
+        responseBody = responseBody.replace("{externalLogins}", "");
         responseBody = responseBody.replace("{formAction}", "/changePassword");
         responseBody = responseBody.replace("{formClass}", hideForm ? "hide" : "show");
         responseBody = responseBody.replace("{repeatPasswordFieldType}", "password");
@@ -142,6 +143,7 @@ public class ChangePasswordPageServlet extends AbstractAuthPageServlet {
     protected String getResultPageBody(Map<String, String[]> params, String message) {
         String responseBody = getPageTemplate().replace("{form_fields}", "");
         responseBody = responseBody.replace("{message}", message);
+        responseBody = responseBody.replace("{externalLogins}", "");
         responseBody = responseBody.replace("{formAction}", "/changePassword");
         responseBody = responseBody.replace("{formClass}", "hide");
         responseBody = responseBody.replace("{repeatPasswordFieldType}", "password");

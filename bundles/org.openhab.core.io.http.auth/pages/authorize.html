@@ -135,6 +135,18 @@ input.field {
 	border-color: rgb(72, 168, 245);
 }
 
+.external {
+	margin-top: 1rem;
+	background-color: transparent;
+	color: rgb(33, 150, 243);
+	border-color: rgb(33, 150, 243);
+}
+
+.external:hover {
+	color: rgb(72, 168, 245);
+	border-color: rgb(72, 168, 245);
+}
+
 .submit {
 	background-color: rgb(33, 150, 243);
 	color: white;
@@ -189,6 +201,7 @@ input.submit:hover {
 			<a class="button cancel" href="/">{cancelButtonLabel}</a>
 			<input class="button submit" type="Submit" value="{buttonLabel}" />
 		</div>
+		{externalLogins}
 	</form>
 	<div class="result{resultClass}">
 		<a class="button submit" href="/">{returnButtonLabel}</a>

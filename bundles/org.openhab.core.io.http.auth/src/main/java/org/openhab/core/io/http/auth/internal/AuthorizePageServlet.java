@@ -18,30 +18,34 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.http.HttpStatus;
-import org.openhab.core.auth.AuthenticatedUser;
 import org.openhab.core.auth.AuthenticationException;
 import org.openhab.core.auth.AuthenticationProvider;
-import org.openhab.core.auth.PendingToken;
 import org.openhab.core.auth.Role;
 import org.openhab.core.auth.User;
 import org.openhab.core.auth.UserRegistry;
 import org.openhab.core.auth.UserSession;
 import org.openhab.core.i18n.LocaleProvider;
+import org.openhab.core.io.http.auth.ExternalLoginProvider;
 import org.openhab.core.util.StringUtils;
 import org.osgi.framework.BundleContext;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Modified;
 import org.osgi.service.component.annotations.Reference;
+import org.osgi.service.component.annotations.ReferenceCardinality;
+import org.osgi.service.component.annotations.ReferencePolicy;
 import org.osgi.service.servlet.whiteboard.propertytypes.HttpWhiteboardServletName;
 import org.osgi.service.servlet.whiteboard.propertytypes.HttpWhiteboardServletPattern;
 import org.slf4j.Logger;
@@ -67,6 +71,7 @@ import jakarta.ws.rs.core.HttpHeaders;
  *
  * @author Yannick Schaus - initial contribution
  * @author Dan Cunningham - Length limits on stored request values, single first administrator sign-up
+ * @author Uli Joergens - Login through external providers
  *
  */
 @NonNullByDefault
@@ -79,6 +84,7 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
 
     static final String CONFIG_ALLOW_EXTERNAL_SITES = "allowExternalSites";
     static final String CONFIRM_HOST_PARAM = "confirm_host";
+    static final String EXTERNAL_LOGIN_PARAM = "external_login";
 
     // The code challenge is kept in the user's record until the code is exchanged, so its length is limited.
     static final int MAX_CODE_CHALLENGE_LENGTH = 128;
@@ -94,6 +100,8 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
 
     private final Logger logger = LoggerFactory.getLogger(AuthorizePageServlet.class);
 
+    private final List<ExternalLoginProvider> externalLoginProviders = new CopyOnWriteArrayList<>();
+
     private volatile boolean allowExternalSites = true;
 
     @Activate
@@ -108,6 +116,15 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
     protected void modified(@Nullable Map<String, Object> config) {
         Object value = config != null ? config.get(CONFIG_ALLOW_EXTERNAL_SITES) : null;
         allowExternalSites = value == null || Boolean.parseBoolean(value.toString());
+    }
+
+    @Reference(cardinality = ReferenceCardinality.MULTIPLE, policy = ReferencePolicy.DYNAMIC)
+    protected void addExternalLoginProvider(ExternalLoginProvider provider) {
+        externalLoginProviders.add(provider);
+    }
+
+    protected void removeExternalLoginProvider(ExternalLoginProvider provider) {
+        externalLoginProviders.remove(provider);
     }
 
     @Override
@@ -185,21 +202,25 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
                 }
             }
 
+            AuthorizationRequest authorizationRequest = new AuthorizationRequest(params.get("client_id")[0],
+                    baseRedirectUri, params.get("scope")[0], firstValue(params, "code_challenge"),
+                    firstValue(params, "code_challenge_method"), firstValue(params, "state"), externalHost);
+
+            // a first administrator has to be created in openHAB, so there is no external login before that
+            @Nullable
+            String externalLoginId = firstValue(params, EXTERNAL_LOGIN_PARAM);
+            if (externalLoginId != null && !isSignupMode()) {
+                removeCsrfToken(params.get("csrf_token")[0]);
+                startExternalLogin(externalLoginId, authorizationRequest, params, req, resp);
+                return;
+            }
+
             if (!params.containsKey("username")) {
                 throw new AuthenticationException("no username");
             }
             if (!params.containsKey("password")) {
                 throw new AuthenticationException("no password");
             }
-
-            String clientId = params.get("client_id")[0];
-            String scope = params.get("scope")[0];
-            @Nullable
-            String codeChallenge = params.containsKey("code_challenge") ? params.get("code_challenge")[0] : null;
-            @Nullable
-            String codeChallengeMethod = params.containsKey("code_challenge_method")
-                    ? params.get("code_challenge_method")[0]
-                    : null;
 
             removeCsrfToken(params.get("csrf_token")[0]);
 
@@ -228,23 +249,13 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
                 logger.info("User {} granted access to the external site {}", user.getName(), baseRedirectUri);
             }
 
-            String authorizationCode = UUID.randomUUID().toString().replace("-", "");
-
-            if (user instanceof AuthenticatedUser authenticatedUser) {
-                PendingToken pendingToken = new PendingToken(authorizationCode, clientId, baseRedirectUri, scope,
-                        codeChallenge, codeChallengeMethod);
-                authenticatedUser.setPendingToken(pendingToken);
-                userRegistry.update(authenticatedUser);
-            }
-
-            String state = params.containsKey("state") ? params.get("state")[0] : null;
-            String location = getRedirectUri(baseRedirectUri, authorizationCode, null, state);
+            String location = authorizationRequest.issueCode(userRegistry, user);
             if (externalHost != null) {
                 // The login page's CSP has "form-action 'self'", so the browser won't follow a redirect from this
                 // form to another site. Send it there from a new page instead.
                 resp.setHeader("Cache-Control", "no-store");
                 resp.setContentType("text/html;charset=UTF-8");
-                resp.getWriter().append(getContinuePage(externalHost, location));
+                resp.getWriter().append(getContinuePage("auth.redirect.continue", externalHost, location));
                 resp.getWriter().close();
             } else {
                 resp.addHeader(HttpHeaders.LOCATION, location);
@@ -270,20 +281,68 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
 
     @Override
     protected String getPageBody(Map<String, String[]> params, String message, boolean hideForm) {
-        return renderPage(getPageTemplate(), message, getFormFields(params), hideForm);
+        return renderPage(getPageTemplate(), message, getFormFields(params), getExternalLoginButtons(), hideForm);
     }
 
-    private String getContinuePage(String host, String location) {
+    private String getExternalLoginButtons() {
+        if (isSignupMode()) {
+            return "";
+        }
+        // "formnovalidate" lets the browser submit the form without a user name and password
+        return externalLoginProviders.stream()
+                .sorted(Comparator.comparing(ExternalLoginProvider::getDisplayName, String.CASE_INSENSITIVE_ORDER)).map(
+                        provider -> "<div><button class=\"button external\" type=\"submit\" name=\""
+                                + EXTERNAL_LOGIN_PARAM + "\" value=\"" + escape(provider.getId()) + "\" formnovalidate>"
+                                + String.format(getLocalizedMessage("auth.button.externallogin"),
+                                        escape(provider.getDisplayName()))
+                                + "</button></div>")
+                .collect(Collectors.joining());
+    }
+
+    private void startExternalLogin(String providerId, AuthorizationRequest authorizationRequest,
+            Map<String, String[]> params, HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        String page;
+        try {
+            ExternalLoginProvider provider = externalLoginProviders.stream()
+                    .filter(candidate -> providerId.equals(candidate.getId())).findFirst()
+                    .orElseThrow(() -> new AuthenticationException("The login provider is not available"));
+            URI loginUri = provider.startLogin(authorizationRequest, req, resp);
+            String scheme = loginUri.getScheme();
+            String host = loginUri.getHost();
+            if (host == null || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
+                throw new AuthenticationException("The login provider returned an unusable address");
+            }
+            // sent on from a page, as the login page's "form-action 'self'" blocks a redirect to another site
+            page = getContinuePage("auth.externallogin.continue", provider.getDisplayName(), loginUri.toString());
+            resp.setHeader("Cache-Control", "no-store");
+        } catch (AuthenticationException | RuntimeException e) {
+            // Not counted as a failed login: an unreachable provider must not slow down logins with a password.
+            logger.warn("Could not start an external login for {}: {}", req.getRemoteAddr(), e.getMessage());
+            logger.debug("Could not start an external login", e);
+            String message = "<div class=\"error\">" + getLocalizedMessage("auth.externallogin.fail") + "</div>";
+            if (authorizationRequest.externalHost() instanceof String externalHost) {
+                message += externalPrompt(externalHost, authorizationRequest.redirectUri());
+            }
+            page = getPageBody(params, message, false);
+        }
+        resp.setContentType("text/html;charset=UTF-8");
+        resp.getWriter().append(page);
+        resp.getWriter().close();
+    }
+
+    private String getContinuePage(String messageKey, String host, String location) {
         String url = escape(location);
         String template = getPageTemplate().replace("</head>",
                 "<meta http-equiv=\"refresh\" content=\"0;url=" + url + "\">\n</head>");
-        String message = String.format(getLocalizedMessage("auth.redirect.continue"),
+        String message = String.format(getLocalizedMessage(messageKey),
                 "<a href=\"" + url + "\">" + escape(host) + "</a>");
-        return renderPage(template, message, "", true);
+        return renderPage(template, message, "", "", true);
     }
 
-    private String renderPage(String template, String message, String formFields, boolean hideForm) {
+    private String renderPage(String template, String message, String formFields, String externalLogins,
+            boolean hideForm) {
         String responseBody = template.replace("{form_fields}", formFields);
+        responseBody = responseBody.replace("{externalLogins}", externalLogins);
         String repeatPasswordFieldType = isSignupMode() ? "password" : "hidden";
         String buttonLabel = getLocalizedMessage(isSignupMode() ? "auth.button.createaccount" : "auth.button.signin");
         responseBody = responseBody.replace("{message}", message);
@@ -377,6 +436,11 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
         return params;
     }
 
+    private static @Nullable String firstValue(Map<String, String[]> params, String name) {
+        String @Nullable [] values = params.get(name);
+        return values != null && values.length > 0 ? values[0] : null;
+    }
+
     private static void denyFraming(HttpServletResponse resp) {
         resp.setHeader("X-Frame-Options", "DENY");
         resp.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
@@ -438,7 +502,7 @@ public class AuthorizePageServlet extends AbstractAuthPageServlet {
         return value == null ? "" : "<input type=\"hidden\" name=\"" + name + "\" value=\"" + escape(value) + "\">";
     }
 
-    private String getRedirectUri(String baseRedirectUri, @Nullable String authorizationCode, @Nullable String error,
+    static String getRedirectUri(String baseRedirectUri, @Nullable String authorizationCode, @Nullable String error,
             @Nullable String state) {
         String redirectUri = baseRedirectUri;
         String separator = baseRedirectUri.contains("?") ? "&" : "?";
